@@ -71,6 +71,24 @@ Item {
   property bool defaultMenuSettled: false
   property bool userMenuSettled: false
   property bool opened: false
+  // Spotlight-style motion (dll.menu). `dismissing` keeps the overlay mapped
+  // for the short exit animation after a cancel (Esc, click outside, toggle).
+  // Launching something closes instantly, like Spotlight does.
+  property bool dismissing: false
+  // +1 drilling into a submenu, -1 going back; drives the rows slide.
+  property int navDirection: 0
+  Timer {
+    id: dismissTimer
+    interval: Style.duration(150)
+    onTriggered: {
+      root.dismissing = false
+      if (!root.opened) root.filterText = ""
+    }
+  }
+  function stopDismiss() {
+    dismissTimer.stop()
+    root.dismissing = false
+  }
   property string mode: "menu"
   readonly property bool dmenuActive: mode === "select" || mode === "input"
   property string dmenuPrompt: ""
@@ -831,6 +849,8 @@ Item {
     panel.freezeCardTop()
     if (!root.item(id)) id = "root"
     if (pushHistory && id !== root.activeMenu) root.navStack = root.navStack.concat([root.activeMenu])
+    var changed = id !== root.activeMenu
+    root.navDirection = pushHistory ? 1 : -1
     root.activeMenu = id
     root.filterText = ""
     root.selectedIndex = 0
@@ -840,6 +860,7 @@ Item {
     root.rebuildDisplay()
     root.invalidateVolatileProvider(id)
     root.loadProviderForMenu(id)
+    if (changed) navAnim.restart()
   }
 
   function goBack() {
@@ -945,12 +966,20 @@ Item {
   }
 
   function cancel() {
+    var animate = opened && panel.contentRevealed && Style.duration(150) > 0
+    if (animate) {
+      dismissing = true
+      dismissTimer.restart()
+    }
     if (root.dmenuActive) root.finishRequest(null)
     opened = false
-    filterText = ""
+    // Keep the rows on screen while the card fades; cleared when it's gone.
+    if (!animate) filterText = ""
   }
 
   function openExistingMenu(initialMenu) {
+    root.stopDismiss()
+    root.navDirection = 0
     requestSerial += 1
     mode = "menu"
     requestActive = false
@@ -975,6 +1004,8 @@ Item {
   }
 
   function openDmenu(payload) {
+    root.stopDismiss()
+    root.navDirection = 0
     requestSerial += 1
     mode = payload.mode === "input" ? "input" : "select"
     dmenuPrompt = String(payload.prompt || (mode === "input" ? Commons.I18n.t("menu.inputPrompt") : Commons.I18n.t("menu.selectPrompt")))
@@ -1272,7 +1303,8 @@ Item {
   }
   OverlayWindow {
     id: panel
-    shown: root.opened && root.rowsLoaded
+    shown: (root.opened && root.rowsLoaded) || root.dismissing
+    shownKeyboardFocus: root.dismissing ? WlrKeyboardFocus.None : WlrKeyboardFocus.Exclusive
     WlrLayershell.namespace: "omarchy-menu"
 
     // The card opens centered exactly as always. The first search keystroke
@@ -1297,10 +1329,15 @@ Item {
     Rectangle {
       anchors.fill: parent
       color: root.scrim
+      opacity: card.revealed ? 1 : 0
+      Behavior on opacity {
+        NumberAnimation { duration: Style.duration(card.revealed ? 200 : 140); easing.type: Easing.OutCubic }
+      }
     }
 
     MouseArea {
       anchors.fill: parent
+      enabled: !root.dismissing
       onClicked: root.cancel()
     }
 
@@ -1314,6 +1351,41 @@ Item {
       color: root.background
       borderSpec: root.borderSpec
       padding: root.contentMargin
+
+      // Spotlight entrance: fade in while settling from 95% scale and a few
+      // pixels above, on Apple's spring-like curve. Exit is a quicker fade
+      // and shrink. States make the in/out timings deterministic.
+      readonly property bool revealed: panel.contentRevealed && root.opened && !root.dismissing
+      transformOrigin: Item.Center
+      transform: Translate { id: cardShift }
+      states: State {
+        name: "hidden"
+        when: !card.revealed
+        PropertyChanges { target: card; opacity: 0; scale: 0.94 }
+        PropertyChanges { target: cardShift; y: -14 }
+      }
+      transitions: [
+        Transition {
+          from: "hidden"; to: ""
+          ParallelAnimation {
+            NumberAnimation { target: card; property: "opacity"; duration: Style.duration(240); easing.type: Easing.OutCubic }
+            NumberAnimation { targets: [card, cardShift]; properties: "scale,y"; duration: Style.duration(340); easing.type: Easing.Bezier; easing.bezierCurve: [0.32, 0.72, 0, 1, 1, 1] }
+          }
+        },
+        Transition {
+          from: ""; to: "hidden"
+          ParallelAnimation {
+            NumberAnimation { target: card; property: "opacity"; duration: Style.duration(130); easing.type: Easing.OutCubic }
+            NumberAnimation { target: card; property: "scale"; to: 0.97; duration: Style.duration(140); easing.type: Easing.OutCubic }
+          }
+        }
+      ]
+
+      // Once a search or submenu pins the top edge, grow/shrink smoothly.
+      Behavior on height {
+        enabled: card.revealed && panel.cardTop >= 0
+        NumberAnimation { duration: Style.duration(200); easing.type: Easing.Bezier; easing.bezierCurve: Style.easeOut }
+      }
 
       MouseArea { anchors.fill: parent; onClicked: {} }
 
@@ -1393,6 +1465,7 @@ Item {
         anchors.bottomMargin: card.contentBottomInset
         anchors.leftMargin: card.contentLeftInset
         spacing: root.contentSpacing
+        clip: true
 
         Rectangle {
           width: parent.width
@@ -1440,6 +1513,18 @@ Item {
             clip: true
             spacing: root.rowSpacing
             boundsBehavior: Flickable.StopAtBounds
+
+            // Submenu drill-in/back: rows slide a touch in the travel direction.
+            transform: Translate { id: navShift }
+            ParallelAnimation {
+              id: navAnim
+              NumberAnimation { target: resultList; property: "opacity"; from: 0.35; to: 1; duration: Style.duration(180); easing.type: Easing.OutCubic }
+              NumberAnimation {
+                target: navShift; property: "x"
+                from: 14 * root.navDirection * (Commons.I18n.rightToLeft ? -1 : 1); to: 0
+                duration: Style.duration(220); easing.type: Easing.Bezier; easing.bezierCurve: [0.32, 0.72, 0, 1, 1, 1]
+              }
+            }
 
             WheelHandler {
               target: null
